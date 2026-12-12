@@ -31,6 +31,11 @@ On top of an upstream release tag, as small commits that each stand alone:
    set, and upstream always decoded it as UTF-16, which turned Korean and
    other non-ASCII text into unrelated characters. Reading NCLOB locators
    (`src/lob.rs`) and NCHAR binds are unchanged and not verified with `UTF8`.
+8. Optional `tls` Cargo feature (`default = []`,
+   `tls = ["dep:pkcs8", "dep:rustls", "dep:webpki-roots"]`) so default TCP
+   builds exclude `rustls`, `aws-lc-sys`, `webpki-roots`, and `pkcs8` for
+   minimal binary size. TCPS requests fail closed with `ErrorKind::TlsOperation`
+   when `tls` is not enabled.
 
 Breaks are always sent in band, as the upstream driver and python-oracledb
 on Windows do. python-oracledb thin on other platforms sends them out of
@@ -45,8 +50,9 @@ The fork tracks `Cargo.lock` for reproducible DevRelay checks. Run
 `cargo fetch --locked` during dependency preparation, then
 `cargo clippy --locked --offline --all-targets -- -D warnings` and
 `cargo test --locked --offline --lib` without database credentials.
-The optional Arrow feature is checked with
-`cargo check --locked --offline --all-targets --features arrow`.
+The optional Arrow and TLS features are checked with
+`cargo check --locked --offline --all-targets --features arrow` and
+`cargo clippy --locked --offline --all-targets --features tls -- -D warnings`.
 `.github/workflows/preflight.yml` runs the same checks on same-repository pull
 requests using group `ci` with explicit Linux x64/build labels. GitHub-hosted
 runners are not used, including for bootstrap. It reuses Rust 1.99.1 and removes
@@ -76,7 +82,7 @@ break tests.
 
 - `main` mirrors upstream `main` and is never committed to.
 - `dbwork/break-<upstream version>` holds the patches on top of the upstream
-  tag of that version, e.g. `dbwork/break-beta5` on `v26.0.0-beta.5`. The
+  tag of that version, e.g. `dbwork/break-beta6` on `v26.0.0-beta.6`. The
   crate version is unchanged, so `[patch.crates-io]` replaces exactly the
   version the consumer pins.
 - Consumers pin a full commit SHA, and every pinned SHA is also tagged
@@ -93,6 +99,20 @@ this fork is proposed upstream as code until that is settled.
 
 [cloudcoms/dbwork]: https://github.com/cloudcoms/dbwork
 [oracle/rust-oracledb]: https://github.com/oracle/rust-oracledb
+
+## Beta.6 sync (2026-12-12)
+
+- Upstream base: `v26.0.0-beta.6` (`f1a0d1890d13128c73ba26034d9da70677f3df6c`).
+- Preserves read-timeout packet buffering, overall connect deadline, cross-thread
+  interrupt + break-polling reset recovery, CESU-8 NCHAR decoding, and optional
+  `tls` feature gating (`default = []`, gating `pkcs8`, `rustls`, and
+  `webpki-roots`).
+- Aligns `Client::reset(reset_received: bool)` with upstream beta.6 (`#23`),
+  preserves beta.6 write call timeout (`#77`) alongside `BreakHandle` read-slice
+  polling, and keeps beta.6's `rustls::crypto::CryptoProvider` fallback (`#34`)
+  inside `#[cfg(feature = "tls")]`.
+- Fork preflight checks default (No-TLS), `--features tls`, and
+  `--features arrow` on the organization's self-hosted Linux x64 runner.
 
 ## Beta.5 sync (2026-11-08)
 

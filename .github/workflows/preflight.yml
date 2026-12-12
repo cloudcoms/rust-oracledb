@@ -50,6 +50,10 @@ jobs:
           check_caps
           cargo +1.99.1 test --locked --offline --lib
           check_caps
+          cargo +1.99.1 clippy --locked --offline --all-targets --features tls -- -D warnings
+          check_caps
+          cargo +1.99.1 test --locked --offline --lib --features tls
+          check_caps
           cargo +1.99.1 check --locked --offline --all-targets --features arrow
           check_caps
 
