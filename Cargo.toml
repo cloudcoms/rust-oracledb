@@ -34,6 +34,8 @@ edition = "2024"
 rust-version = "1.89"
 
 [features]
+default = []
+tls = ["dep:pkcs8", "dep:rustls", "dep:webpki-roots"]
 arrow = ["dep:arrow-array", "dep:arrow-schema"]
 
 [dependencies]
@@ -46,13 +48,13 @@ cbc = "0.2.1"
 chrono = "0.4.45"
 md-5 = "0.11.0"
 pbkdf2 = "0.13.0"
-pkcs8 = { version = "0.11.0", features = ["pem", "encryption"] }
+pkcs8 = { version = "0.11.0", features = ["pem", "encryption"], optional = true }
 rand = "0.10.2"
-rustls = "0.23.42"
+rustls = { version = "0.23.42", optional = true }
 sha1 = "0.11.0"
 sha2 = "0.11.0"
 uuid = { version = "1.24.0", features = ["v4"] }
-webpki-roots = "1.0.8"
+webpki-roots = { version = "1.0.8", optional = true }
 whoami = "2.1.2"
 
 [dev-dependencies]

@@ -30,6 +30,7 @@
 
 use std::error;
 use std::fmt;
+#[cfg(feature = "tls")]
 use std::io;
 use std::str;
 
@@ -45,6 +46,7 @@ pub enum ErrorKind {
     CallTimeoutExceeded,
     CannotConvertToArrowDecimal(String, u8, i8),
     ColumnTruncated(usize, usize),
+    ConnectTimeoutExceeded,
     DbError(DbError),
     DbObjectTypeUnavailable,
     DeadConnection,
@@ -174,12 +176,14 @@ impl<T> From<std::sync::PoisonError<T>> for Error {
     }
 }
 
+#[cfg(feature = "tls")]
 impl From<rustls::Error> for Error {
     fn from(e: rustls::Error) -> Error {
         Self::tls_operation(e)
     }
 }
 
+#[cfg(feature = "tls")]
 impl From<rustls::pki_types::pem::Error> for Error {
     fn from(e: rustls::pki_types::pem::Error) -> Error {
         Self::new(ErrorKind::PemFileOperation, Some(Box::new(e)))
@@ -209,6 +213,9 @@ impl fmt::Display for Error {
                  decimal({precision}, {scale})"
                 )?
             }
+            ErrorKind::ConnectTimeoutExceeded => fmt.write_str(
+                "the configured connect timeout was exceeded",
+            )?,
             ErrorKind::ColumnTruncated(col_value_size, actual_size) => write!(
                 fmt,
                 "column truncated to {col_value_size} bytes. \
@@ -526,6 +533,10 @@ impl Error {
         )
     }
 
+    pub(crate) fn connect_timeout_exceeded() -> Error {
+        Error::new(ErrorKind::ConnectTimeoutExceeded, None)
+    }
+
     pub(crate) fn db_error(db_error: DbError) -> Error {
         Error::new(ErrorKind::DbError(db_error), None)
     }
@@ -778,8 +789,14 @@ impl Error {
         Error::new(ErrorKind::ServerVersionNotSupported, None)
     }
 
+    #[cfg(feature = "tls")]
     pub(crate) fn tls_operation(e: rustls::Error) -> Error {
         Error::new(ErrorKind::TlsOperation, Some(Box::new(e)))
+    }
+
+    #[cfg(not(feature = "tls"))]
+    pub(crate) fn tls_not_supported() -> Error {
+        Error::new(ErrorKind::TlsOperation, None)
     }
 
     pub(crate) fn tns_alias_not_found(
@@ -885,6 +902,7 @@ impl Error {
         Error::new(ErrorKind::ValueWasNull, None)
     }
 
+    #[cfg(feature = "tls")]
     pub(crate) fn wallet_password_missing_or_invalid(
         name: String,
         message: String,
@@ -895,10 +913,12 @@ impl Error {
         )
     }
 
+    #[cfg(feature = "tls")]
     pub(crate) fn wallet_missing(e: io::Error, file_name: String) -> Error {
         Error::new(ErrorKind::WalletUnreadable(file_name), Some(Box::new(e)))
     }
 
+    #[cfg(feature = "tls")]
     pub(crate) fn wallet_private_key_invalid(reason: String) -> Error {
         Error::new(ErrorKind::WalletPrivateKeyInvalid(reason), None)
     }

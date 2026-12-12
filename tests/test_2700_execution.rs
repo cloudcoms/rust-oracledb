@@ -772,14 +772,14 @@ fn test_2728(conn: oracledb::Connection) -> Result<(), oracledb::Error> {
             .statement("select * from test_2728 order by c1")?
             .prefetch_rows(5)
             .build()?;
-        let mut expected_value: usize = 1;
-        for row_result in statement.query(&[])? {
+        for (expected_value, row_result) in
+            (1usize..).zip(statement.query(&[])?)
+        {
             let row = row_result?;
             assert_eq!(row.get::<usize>(0)?, expected_value);
             for column_num in 1..9 {
                 assert_eq!(row.get::<Option<usize>>(column_num)?, None);
             }
-            expected_value += 1;
         }
     }
     Ok(())
