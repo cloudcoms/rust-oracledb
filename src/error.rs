@@ -45,6 +45,7 @@ pub enum ErrorKind {
     CallTimeoutExceeded,
     CannotConvertToArrowDecimal(String, u8, i8),
     ColumnTruncated(usize, usize),
+    ConnectTimeoutExceeded,
     DbError(DbError),
     DbObjectTypeUnavailable,
     DeadConnection,
@@ -209,6 +210,9 @@ impl fmt::Display for Error {
                  decimal({precision}, {scale})"
                 )?
             }
+            ErrorKind::ConnectTimeoutExceeded => fmt.write_str(
+                "the configured connect timeout was exceeded",
+            )?,
             ErrorKind::ColumnTruncated(col_value_size, actual_size) => write!(
                 fmt,
                 "column truncated to {col_value_size} bytes. \
@@ -524,6 +528,10 @@ impl Error {
             ErrorKind::ColumnTruncated(col_value_size, actual_size),
             None,
         )
+    }
+
+    pub(crate) fn connect_timeout_exceeded() -> Error {
+        Error::new(ErrorKind::ConnectTimeoutExceeded, None)
     }
 
     pub(crate) fn db_error(db_error: DbError) -> Error {

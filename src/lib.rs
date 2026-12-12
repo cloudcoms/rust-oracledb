@@ -40,6 +40,7 @@ compile_error!("This crate only supports 64-bit architectures.");
 #[cfg(feature = "arrow")]
 mod arrow;
 mod bind_params;
+mod break_handle;
 mod client;
 mod column_index;
 mod config;
@@ -77,6 +78,7 @@ mod write_buffer;
 // public structs
 #[cfg(feature = "arrow")]
 pub use crate::arrow::ArrowBatchReader;
+pub use crate::break_handle::BreakHandle;
 pub use crate::config::Config;
 pub use crate::config::PoolConfig;
 pub use crate::connection::Connection;
