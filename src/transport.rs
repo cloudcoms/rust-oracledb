@@ -54,6 +54,7 @@ use rustls::pki_types::pem::PemObject;
 #[cfg(feature = "tls")]
 use rustls::sign::CertifiedKey;
 
+use chrono::{Datelike, Timelike};
 use std::cmp::min;
 use std::env;
 #[cfg(feature = "tls")]
@@ -254,6 +255,29 @@ struct CustomClientCertResolver {
 // how many bytes should be included for each line of packet output
 const BYTES_PER_LINE: usize = 8;
 
+/// Formats a debug packet header timestamp without pulling in `chrono::format`.
+fn format_op_header(
+    now: chrono::NaiveDateTime,
+    op: &str,
+    op_num: usize,
+    socket_num: &str,
+) -> String {
+    let micros = (now.nanosecond() % 1_000_000_000) / 1_000;
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06} {} [op {}] on socket {}",
+        now.year(),
+        now.month(),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+        micros,
+        op,
+        op_num,
+        socket_num
+    )
+}
+
 // PEM file header/footers
 #[cfg(feature = "tls")]
 const PEM_ENCRYPTED_PRIVATE_KEY_HEADER: &str =
@@ -346,12 +370,11 @@ impl Transport {
 
     /// Returns the op header used when displaying packet data.
     fn get_op_header(&self, op: &str) -> String {
-        let formatted_date =
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.6f");
-
-        format!(
-            "{} {} [op {}] on socket {}",
-            formatted_date, op, self.op_num, self.socket_num
+        format_op_header(
+            chrono::Local::now().naive_local(),
+            op,
+            self.op_num,
+            &self.socket_num,
         )
     }
 
@@ -792,5 +815,25 @@ mod tests {
         let packet = transport.receive_packet().unwrap();
         assert_eq!(packet.buf, second[8..]);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn format_op_header_matches_zero_padded_strftime_output() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 3, 5).unwrap();
+        let early = date.and_hms_nano_opt(4, 7, 9, 7_000).unwrap();
+        assert_eq!(
+            format_op_header(early, "Sending packet", 12, "42"),
+            "2026-03-05 04:07:09.000007 Sending packet [op 12] on socket 42"
+        );
+        let late = date.and_hms_nano_opt(23, 59, 59, 999_999_999).unwrap();
+        assert_eq!(
+            format_op_header(late, "Receiving packet", 3, "7"),
+            "2026-03-05 23:59:59.999999 Receiving packet [op 3] on socket 7"
+        );
+        let leap = date.and_hms_nano_opt(23, 59, 59, 1_500_000_000).unwrap();
+        assert_eq!(
+            format_op_header(leap, "Sending packet", 1, "9"),
+            "2026-03-05 23:59:59.500000 Sending packet [op 1] on socket 9"
+        );
     }
 }
