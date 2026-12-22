@@ -36,6 +36,10 @@ On top of an upstream release tag, as small commits that each stand alone:
    builds exclude `rustls`, `aws-lc-sys`, `webpki-roots`, and `pkcs8` for
    minimal binary size. TCPS requests fail closed with `ErrorKind::TlsOperation`
    when `tls` is not enabled.
+9. `Transport::get_op_header()` formats `RSO_DEBUG_PACKETS` timestamps directly
+   via `chrono::{Datelike, Timelike}` instead of `chrono::format::strftime`,
+   preserving identical output while dropping `chrono::format` tables from
+   size-focused binaries.
 
 Breaks are always sent in band, as the upstream driver and python-oracledb
 on Windows do. python-oracledb thin on other platforms sends them out of
