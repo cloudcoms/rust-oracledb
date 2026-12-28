@@ -349,7 +349,8 @@ impl AuthMessage {
                 _ => crate::enquote_literal(&value),
             }
         } else {
-            let offset_seconds = jiff::ZonedDateTime::now().offset().seconds();
+            let offset_seconds =
+                crate::utils::local_offset(jiff::Timestamp::now()).seconds();
             let tz_hour = offset_seconds / 3600;
             let tz_minute = (offset_seconds - (tz_hour * 3600)) / 60;
             if tz_hour < 0 || tz_minute < 0 {

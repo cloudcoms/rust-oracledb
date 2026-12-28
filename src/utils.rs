@@ -234,6 +234,22 @@ pub fn is_simple_sql_name(value: &str) -> bool {
     parser.parse_simple_sql_name().is_some() && parser.next_char().is_none()
 }
 
+/// Resolve the local offset at the requested instant, including DST. Do not
+/// cache the offset across sessions. Like Jiff, fall back to UTC on failure.
+#[cfg(windows)]
+pub(crate) fn local_offset(at: jiff::Timestamp) -> jiff::tz::Offset {
+    time::OffsetDateTime::from_unix_timestamp(at.as_second())
+        .ok()
+        .and_then(|t| time::UtcOffset::local_offset_at(t).ok())
+        .and_then(|o| jiff::tz::Offset::from_seconds(o.whole_seconds()).ok())
+        .unwrap_or(jiff::tz::Offset::UTC)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn local_offset(at: jiff::Timestamp) -> jiff::tz::Offset {
+    jiff::tz::TimeZone::system().to_offset(at)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

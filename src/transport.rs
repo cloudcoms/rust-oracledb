@@ -345,6 +345,28 @@ fn print_packet(operation: &str, data: &[u8]) {
     println!("{}\n", output_lines.join("\n"));
 }
 
+/// Keep the packet log format without linking a general strftime formatter.
+fn format_op_header(
+    now: jiff::civil::DateTime,
+    op: &str,
+    op_num: usize,
+    socket_num: &str,
+) -> String {
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06} {} [op {}] on socket {}",
+        now.year(),
+        now.month(),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+        now.subsec_nanosecond() / 1_000,
+        op,
+        op_num,
+        socket_num
+    )
+}
+
 impl Transport {
     /// Extracts a packet from the data that has been received from the
     /// database. If insufficient bytes have been read, None is returned which
@@ -375,12 +397,12 @@ impl Transport {
 
     /// Returns the op header used when displaying packet data.
     fn get_op_header(&self, op: &str) -> String {
-        let formatted_date =
-            jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.6f");
-
-        format!(
-            "{} {} [op {}] on socket {}",
-            formatted_date, op, self.op_num, self.socket_num
+        let now = jiff::Timestamp::now();
+        format_op_header(
+            crate::utils::local_offset(now).to_datetime(now),
+            op,
+            self.op_num,
+            &self.socket_num,
         )
     }
 
@@ -824,5 +846,19 @@ mod tests {
         let packet = transport.receive_packet().unwrap();
         assert_eq!(packet.data(), &second[8..]);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn packet_header_preserves_padding_and_truncates_to_microseconds() {
+        let early = jiff::civil::date(2026, 3, 5).at(4, 7, 9, 7_000);
+        let late = jiff::civil::date(2026, 3, 5).at(23, 59, 59, 999_999_999);
+        assert_eq!(
+            format_op_header(early, "Sending packet", 12, "42"),
+            "2026-03-05 04:07:09.000007 Sending packet [op 12] on socket 42"
+        );
+        assert_eq!(
+            format_op_header(late, "Receiving packet", 3, "7"),
+            "2026-03-05 23:59:59.999999 Receiving packet [op 3] on socket 7"
+        );
     }
 }
