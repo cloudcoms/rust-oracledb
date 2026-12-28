@@ -34,6 +34,8 @@ edition = "2024"
 rust-version = "1.89"
 
 [features]
+default = []
+tls = ["dep:pkcs8", "dep:rustls", "dep:webpki-roots"]
 arrow = ["dep:arrow-array", "dep:arrow-schema"]
 chrono = ["dep:chrono"]
 
@@ -48,13 +50,13 @@ chrono = { version = "0.4.46", optional = true }
 jiff = "1.1.1"
 md-5 = "0.11.0"
 pbkdf2 = "0.13.0"
-pkcs8 = { version = "0.11.0", features = ["pem", "encryption"] }
+pkcs8 = { version = "0.11.0", features = ["pem", "encryption"], optional = true }
 rand = "0.10.4"
-rustls = "0.23.49"
+rustls = { version = "0.23.49", optional = true }
 sha1 = "0.11.0"
 sha2 = "0.11.3"
 uuid = { version = "1.29.3", features = ["v4"] }
-webpki-roots = "1.0.12"
+webpki-roots = { version = "1.0.12", optional = true }
 whoami = "2.1.3"
 
 [dev-dependencies]

@@ -30,13 +30,19 @@
 //-----------------------------------------------------------------------------
 
 mod capabilities;
+#[cfg(test)]
+mod tests;
 
 use std::mem;
 use std::net::SocketAddr;
 use std::net::TcpStream;
+use std::net::ToSocketAddrs;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 
 use crate::bind_params::BindParameters;
+use crate::break_handle::BreakState;
 use crate::config::Address;
 use crate::config::Config;
 use crate::config::Description;
@@ -88,6 +94,24 @@ const TTC_END_USER_SECURITY_CONTEXT_HASH_KEY: &str = "ORCL_XS_AUTH_HASH";
 const BUF_BASE_CAPACITY: usize = 8 * 1024;
 const BUF_MAX_CAPACITY: usize = 64 * 1024;
 
+/// While a break handle exists, the client waits for the database in slices of
+/// at most this length so that it can notice an interrupt request.
+const BREAK_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Stands in for a call whose interrupt was answered only after the call had
+/// already completed; used to read that answer. It is never sent.
+struct InterruptAckMessage;
+
+impl Message for InterruptAckMessage {
+    fn serialize(
+        &self,
+        _client: &Client,
+        _buf: &mut WriteBuffer,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 pub struct Client {
     transport: Transport,
     caps: capabilities::Capabilities,
@@ -120,6 +144,12 @@ pub struct Client {
     db_timezone_offset: OracleIntervalDS,
     session_id: usize,
     serial_num: usize,
+    break_state: Arc<BreakState>,
+    break_in_progress: bool,
+    break_polling: bool,
+    call_timeout: Option<Duration>,
+    in_connect: bool,
+    connect_deadline: Option<Instant>,
 }
 
 pub(crate) type ClientRef = std::sync::Arc<std::sync::Mutex<Client>>;
@@ -132,9 +162,168 @@ impl Client {
         message: &mut impl Message,
         row_sink: &mut impl RowSink,
     ) -> Result<Response, Error> {
+        self.sync_break_polling()?;
         message.pre_process(self);
         self.send_message(message)?;
-        self.receive_response(message, row_sink)
+        let result = self.receive_response(message, row_sink);
+        if self.break_in_progress {
+            // The call completed before the server acted on the interrupt.
+            // Drain the late acknowledgement without overwriting a call error.
+            let ack = self.receive_interrupt_ack();
+            if result.is_ok()
+                && let Err(err) = ack
+            {
+                row_sink.cleanup(self);
+                return Err(err);
+            }
+        }
+        result
+    }
+
+    /// Reads the answer of the database to an interrupt sent during a call
+    /// that completed before the database acted on it.
+    fn receive_interrupt_ack(&mut self) -> Result<(), Error> {
+        let result =
+            self.receive_response(&mut InterruptAckMessage, &mut NoOpRowSink);
+        self.finish_break();
+        result.map(|_| ())
+    }
+
+    /// The remaining time for the entire connect attempt, across addresses,
+    /// retries, TLS negotiation and authentication.
+    pub(crate) fn remaining_connect_time(
+        &self,
+    ) -> Result<Option<Duration>, Error> {
+        self.connect_deadline
+            .map(|deadline| {
+                let remaining =
+                    deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    Err(Error::connect_timeout_exceeded())
+                } else {
+                    Ok(remaining)
+                }
+            })
+            .transpose()
+    }
+
+    /// Arms both socket directions before any connect-time I/O, including
+    /// TLS negotiation (which may read while writing a handshake).
+    fn arm_connect_deadline(&self) -> Result<(), Error> {
+        if let Some(remaining) = self.remaining_connect_time()? {
+            self.transport.set_timeout(Some(remaining))?;
+        }
+        Ok(())
+    }
+
+    /// A retry delay must not outlive the one overall connect deadline.
+    /// Also called only between attempts (never after the final attempt).
+    pub(crate) fn wait_before_connect_retry(
+        &self,
+        delay: Duration,
+    ) -> Result<(), Error> {
+        if let Some(remaining) = self.remaining_connect_time()?
+            && delay >= remaining
+        {
+            std::thread::sleep(remaining);
+            return Err(Error::connect_timeout_exceeded());
+        }
+        std::thread::sleep(delay);
+        self.remaining_connect_time()?;
+        Ok(())
+    }
+
+    /// Returns whether the call timeout elapsed since the given instant.
+    fn call_timeout_expired(&self, wait_started: Instant) -> bool {
+        self.call_timeout
+            .is_some_and(|timeout| wait_started.elapsed() >= timeout)
+    }
+
+    /// Opens a TCP connection to the given address, honouring the transport
+    /// connect timeout and the overall connect deadline.
+    fn dial(
+        &self,
+        sock_addr: SocketAddr,
+        transport_timeout: Option<Duration>,
+    ) -> Result<TcpStream, Error> {
+        let timeout = match self.remaining_connect_time()? {
+            Some(remaining) => {
+                Some(transport_timeout.map_or(remaining, |t| t.min(remaining)))
+            }
+            None => transport_timeout,
+        };
+        let result = match timeout {
+            Some(timeout) => TcpStream::connect_timeout(&sock_addr, timeout),
+            None => TcpStream::connect(sock_addr),
+        };
+        result.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                Error::connect_timeout_exceeded()
+            } else {
+                e.into()
+            }
+        })
+    }
+
+    /// Resolves the host and opens a TCP connection to the first address that
+    /// accepts it, like TcpStream::connect((host, port)) but with timeouts.
+    fn dial_host(
+        &self,
+        host: &str,
+        port: u16,
+        transport_timeout: Option<Duration>,
+    ) -> Result<TcpStream, Error> {
+        let mut last_err = None;
+        for sock_addr in (host, port).to_socket_addrs()? {
+            match self.dial(sock_addr, transport_timeout) {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "could not resolve to any addresses",
+            )
+            .into()
+        }))
+    }
+
+    /// Ends the interrupt handling for the current call.
+    fn finish_break(&mut self) {
+        self.break_in_progress = false;
+        self.break_state.clear();
+    }
+
+    /// Sends an in-band interrupt for the call in progress.
+    fn send_break(&mut self) -> Result<(), Error> {
+        self.break_in_progress = true;
+        self.break_state.clear();
+        self.send_marker(constants::MARKER_TYPE_INTERRUPT)
+    }
+
+    /// Returns the read timeout to use on the socket outside of connect.
+    fn socket_timeout(&self) -> Option<Duration> {
+        if self.break_polling {
+            Some(
+                self.call_timeout.map_or(BREAK_POLL_INTERVAL, |t| {
+                    t.min(BREAK_POLL_INTERVAL)
+                }),
+            )
+        } else {
+            self.call_timeout
+        }
+    }
+
+    /// Switches to waiting in short slices once a break handle exists (and
+    /// back once the handles are invalidated).
+    fn sync_break_polling(&mut self) -> Result<(), Error> {
+        let enabled = self.break_state.is_enabled();
+        if enabled != self.break_polling {
+            self.break_polling = enabled;
+            self.transport.set_read_timeout(self.socket_timeout())?;
+        }
+        Ok(())
     }
 
     /// Process a control packet received from the database.
@@ -191,7 +380,17 @@ impl Client {
         resp: &mut Response,
     ) -> Result<(), Error> {
         let supports_end_of_response = self.supports_end_of_response();
+        let wait_started = Instant::now();
         loop {
+            if self.break_polling
+                && !self.break_in_progress
+                && self.break_state.is_requested()
+            {
+                self.send_break()?;
+            }
+            if self.in_connect {
+                self.arm_connect_deadline()?;
+            }
             match self.transport.receive_packet() {
                 Ok(packet) => match packet.packet_type() {
                     constants::PACKET_TYPE_CONTROL => {
@@ -217,11 +416,20 @@ impl Client {
                     }
                 },
                 Err(err) => {
-                    return if err.is_call_timeout_exceeded() {
-                        self.recover_from_error(err, buf, resp)
-                    } else {
-                        Err(err)
-                    };
+                    if err.is_call_timeout_exceeded() {
+                        // the connection is discarded on any connect failure
+                        if self.in_connect {
+                            return Err(Error::connect_timeout_exceeded());
+                        }
+                        // a short poll slice elapsed: check for a request
+                        if self.break_polling
+                            && !self.call_timeout_expired(wait_started)
+                        {
+                            continue;
+                        }
+                        return self.recover_from_error(err, buf, resp);
+                    }
+                    return Err(err);
                 }
             }
         }
@@ -301,7 +509,9 @@ impl Client {
         buf: &mut Vec<u8>,
         resp: &mut Response,
     ) -> Result<(), Error> {
-        self.send_marker(constants::MARKER_TYPE_INTERRUPT)
+        let interrupt =
+            if self.break_in_progress { Ok(()) } else { self.send_break() };
+        interrupt
             .and_then(|_| self.reset(false, buf, resp))
             .map_err(|_| self.unrecoverable_error())
             .and_then(|_| Err(err))
@@ -325,6 +535,12 @@ impl Client {
     /// The packet received after the reset has completed is returned to the
     /// caller. Note that some databases return multiple reset markers so
     /// these are also accommodated.
+    ///
+    /// `reset_received` indicates whether a reset marker was already received
+    /// before starting the reset. While waiting in short slices for a break
+    /// handle, the wait is bounded by one call timeout (if one is set), like a
+    /// single read without a break handle. Any further marker packets that
+    /// follow the reset marker are skipped, as python-oracledb does.
     fn reset(
         &mut self,
         reset_received: bool,
@@ -335,13 +551,30 @@ impl Client {
         let mut reset_received = reset_received;
         buf.clear();
         resp.reset();
+        let wait_started = Instant::now();
         loop {
-            let packet = self.transport.receive_packet()?;
+            let packet = match self.transport.receive_packet() {
+                Ok(packet) => packet,
+                Err(err)
+                    if err.is_call_timeout_exceeded()
+                        && self.break_polling
+                        && !self.in_connect
+                        && self
+                            .call_timeout
+                            .is_none_or(|t| wait_started.elapsed() < t) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             if packet.has_reset_marker() {
                 reset_received = true;
-            } else if reset_received {
+            } else if reset_received
+                && packet.packet_type() != constants::PACKET_TYPE_MARKER
+            {
                 buf.extend_from_slice(packet.data());
                 resp.add_packet(&packet);
+                self.finish_break();
                 break;
             }
         }
@@ -387,23 +620,38 @@ impl Client {
             self.write_piggybacks(buf);
         }
         message.serialize(self, buf)?;
-        self.transport.send_packets(
-            message.get_packet_type(),
-            message.get_packet_flags(),
-            message.get_data_flags(),
-            buf.get_buf(),
-        )?;
+        if self.in_connect {
+            self.arm_connect_deadline()?;
+        }
+        self.transport
+            .send_packets(
+                message.get_packet_type(),
+                message.get_packet_flags(),
+                message.get_data_flags(),
+                buf.get_buf(),
+            )
+            .map_err(|err| self.connect_write_error(err))?;
         if message.extended_data_needed() {
             buf.clear();
             message.serialize_extended_data(self, buf)?;
-            self.transport.send_packets(
-                constants::PACKET_TYPE_DATA,
-                0,
-                0,
-                buf.get_buf(),
-            )?;
+            if self.in_connect {
+                self.arm_connect_deadline()?;
+            }
+            self.transport
+                .send_packets(constants::PACKET_TYPE_DATA, 0, 0, buf.get_buf())
+                .map_err(|err| self.connect_write_error(err))?;
         }
         Ok(())
+    }
+
+    /// Socket read/write timeouts during connection establishment have a
+    /// different public error kind from call timeouts after login.
+    fn connect_write_error(&self, err: Error) -> Error {
+        if self.in_connect && err.is_call_timeout_exceeded() {
+            Error::connect_timeout_exceeded()
+        } else {
+            err
+        }
     }
 
     /// Returns the write buffer back to the client in order to reuse its heap
@@ -416,6 +664,7 @@ impl Client {
     /// is no longer deemed usable. The connection is closed and an error is
     /// returned.
     fn unrecoverable_error(&mut self) -> Error {
+        self.finish_break();
         let _ = self.transport.close();
         Error::unable_to_recover()
     }
@@ -785,9 +1034,27 @@ impl Client {
     /// Establishes a connection to the database and returns the client object
     /// as well as database info.
     pub(crate) fn connect(&mut self) -> Result<DbInfo, Error> {
+        self.in_connect = true;
+        self.connect_deadline =
+            self.config.connect_timeout().map(|t| Instant::now() + t);
+        let result = self.connect_with_options().and_then(|info| {
+            self.remaining_connect_time()?;
+            Ok(info)
+        });
+        self.in_connect = false;
+        self.connect_deadline = None;
+        let db_info = result?;
+        self.transport.set_read_timeout(self.socket_timeout())?;
+        self.transport.set_write_timeout(self.call_timeout)?;
+        Ok(db_info)
+    }
+
+    /// Tries each of the connect options in turn.
+    fn connect_with_options(&mut self) -> Result<DbInfo, Error> {
         let mut result = Err(Error::unexpected_result());
         let options = self.config.get_options()?;
         for option in options.iter() {
+            self.remaining_connect_time()?;
             match option.connect(self) {
                 Ok(_) => {
                     return self.connect_phase_two(option.description());
@@ -810,13 +1077,14 @@ impl Client {
         address: &Address,
         description: &Description,
     ) -> Result<(), Error> {
-        let stream =
-            if let Some(timeout) = self.config.transport_connect_timeout() {
-                TcpStream::connect_timeout(&sock_addr, timeout)?
-            } else {
-                TcpStream::connect(sock_addr)?
-            };
-        self.transport.connect(stream, address, &self.config)?;
+        // A DESCRIPTION override takes precedence over the Config default.
+        let transport_timeout = description
+            .effective_transport_connect_timeout(
+                self.config.transport_connect_timeout(),
+            );
+        let stream = self.dial(sock_addr, transport_timeout)?;
+        let remaining = self.remaining_connect_time()?;
+        self.transport.connect(stream, address, &self.config, remaining)?;
         self.transport.set_max_packet_size(description.sdu() as usize);
         let mut address = address.clone();
         let mut connect_data = connect_data.to_string();
@@ -833,12 +1101,17 @@ impl Client {
                 {
                     address = parse_redirect_data(before)?;
                     connect_data = after.to_string();
-                    let new_stream =
-                        TcpStream::connect((address.host(), address.port()))?;
+                    let new_stream = self.dial_host(
+                        address.host(),
+                        address.port(),
+                        transport_timeout,
+                    )?;
+                    let remaining = self.remaining_connect_time()?;
                     self.transport.connect(
                         new_stream,
                         &address,
                         &self.config,
+                        remaining,
                     )?;
                     connect_message = ConnectMessage::new(
                         &connect_data,
@@ -852,6 +1125,7 @@ impl Client {
                 }
             }
             if connect_message.tls_renegotiation_needed {
+                self.arm_connect_deadline()?;
                 self.transport.negotiate_tls(address.host(), &self.config)?;
             }
         }
@@ -927,6 +1201,10 @@ impl Client {
     pub(crate) fn end_request(&mut self) -> Result<(), Error> {
         self.clear_end_user_security_context();
         self.last_warning = None;
+        self.break_state.new_generation();
+        self.break_in_progress = false;
+        self.break_polling = false;
+        self.call_timeout = None;
         self.transport.set_timeout(None)?;
         if self.in_request && self.pending_session_state != 0 {
             self.in_request = false;
@@ -1084,7 +1362,13 @@ impl Client {
     pub(crate) fn get_call_timeout(
         &self,
     ) -> Result<Option<std::time::Duration>, Error> {
-        self.transport.get_read_timeout()
+        // the socket may be armed with a shorter poll interval
+        self.transport.get_read_timeout().map(|_| self.call_timeout)
+    }
+
+    /// Returns the state shared with break handles.
+    pub(crate) fn break_state(&self) -> Arc<BreakState> {
+        Arc::clone(&self.break_state)
     }
 
     /// Returns the compile time capabilities.
@@ -1221,6 +1505,12 @@ impl Client {
             db_timezone_offset: OracleIntervalDS::default(),
             session_id: 0,
             serial_num: 0,
+            break_state: BreakState::new(),
+            break_in_progress: false,
+            break_polling: false,
+            call_timeout: None,
+            in_connect: false,
+            connect_deadline: None,
         }
     }
 
@@ -1311,10 +1601,19 @@ impl Client {
     /// Sets the call timeout to use on the connection or an error if the
     /// connection is not currently established.
     pub(crate) fn set_call_timeout(
-        &self,
+        &mut self,
         duration: Option<std::time::Duration>,
     ) -> Result<(), Error> {
-        self.transport.set_timeout(duration)
+        let previous = mem::replace(&mut self.call_timeout, duration);
+        let result = self
+            .transport
+            .set_read_timeout(self.socket_timeout())
+            .and_then(|()| self.transport.set_write_timeout(duration));
+        if result.is_err() {
+            self.call_timeout = previous;
+            let _ = self.transport.set_read_timeout(self.socket_timeout());
+        }
+        result
     }
 
     /// Sets the database time zone offset.

@@ -32,16 +32,21 @@
 // -----------------------------------------------------------------------------
 
 use std::collections::HashMap;
+#[cfg(feature = "tls")]
 use std::sync::Arc;
 
 use aes::cipher::BlockModeDecrypt;
 use aes::cipher::BlockModeEncrypt;
 use aes::cipher::KeyIvInit;
 use aes::cipher::block_padding::NoPadding;
+#[cfg(feature = "tls")]
 use base64ct::Encoding;
 use rand::RngExt;
+#[cfg(feature = "tls")]
 use rustls::crypto::CryptoProvider;
+#[cfg(feature = "tls")]
 use rustls::pki_types::PrivateKeyDer;
+#[cfg(feature = "tls")]
 use rustls::pki_types::pem::PemObject;
 use sha2::Digest;
 
@@ -140,6 +145,7 @@ impl AuthMessage {
     }
 
     /// Adds the pairs required for IAM authentication.
+    #[cfg(feature = "tls")]
     fn add_pairs_for_iam_auth(
         &mut self,
         transport: &Transport,
@@ -541,11 +547,19 @@ impl AuthMessage {
         config: &Config,
         description: &Description,
     ) -> Result<(), Error> {
+        #[cfg(not(feature = "tls"))]
+        let _ = (transport, description);
         match config.get_auth_type() {
+            #[cfg(not(feature = "tls"))]
+            AuthType::Token(_) | AuthType::TokenAndPrivateKey { .. } => {
+                Err(Error::tls_not_supported())
+            }
+            #[cfg(feature = "tls")]
             AuthType::Token(token) => {
                 self.add_pair("AUTH_TOKEN", &token.get_value_as_string(), 0);
                 Ok(())
             }
+            #[cfg(feature = "tls")]
             AuthType::TokenAndPrivateKey { token, private_key } => {
                 self.add_pair("AUTH_TOKEN", &token.get_value_as_string(), 0);
                 self.add_pairs_for_iam_auth(

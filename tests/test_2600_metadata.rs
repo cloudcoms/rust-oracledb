@@ -26,6 +26,8 @@
 // test_2600_metadata()
 //-----------------------------------------------------------------------------
 
+#![allow(clippy::too_many_arguments)]
+
 mod common;
 
 use common::conn;
