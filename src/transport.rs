@@ -37,22 +37,35 @@ use std::os::windows::io::AsRawSocket;
 
 use std::cmp::min;
 use std::env;
+#[cfg(feature = "tls")]
 use std::fs;
 use std::io::Read;
 use std::io::Write;
+#[cfg(feature = "tls")]
 use std::net::SocketAddr;
 use std::net::TcpStream;
+#[cfg(feature = "tls")]
 use std::path::Path;
+#[cfg(feature = "tls")]
 use std::sync::Arc;
 
+#[cfg(feature = "tls")]
 use pkcs8::DecodePrivateKey;
+#[cfg(feature = "tls")]
 use rustls::ClientConfig as TlsClientConfig;
+#[cfg(feature = "tls")]
 use rustls::ClientConnection as TlsClientConnection;
+#[cfg(feature = "tls")]
 use rustls::StreamOwned as TlsStream;
+#[cfg(feature = "tls")]
 use rustls::crypto::CryptoProvider;
+#[cfg(feature = "tls")]
 use rustls::pki_types::CertificateDer;
+#[cfg(feature = "tls")]
 use rustls::pki_types::PrivateKeyDer;
+#[cfg(feature = "tls")]
 use rustls::pki_types::pem::PemObject;
+#[cfg(feature = "tls")]
 use rustls::sign::CertifiedKey;
 
 use crate::config::Address;
@@ -64,6 +77,7 @@ use crate::packet::Packet;
 
 enum LowLevelTransport {
     Tcp(TcpStream),
+    #[cfg(feature = "tls")]
     Tls(Box<TlsStream<TlsClientConnection, TcpStream>>),
 }
 
@@ -89,6 +103,7 @@ impl LowLevelTransport {
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.flush(),
+            #[cfg(feature = "tls")]
             Self::Tls(s) => s.flush(),
         }
     }
@@ -97,11 +112,25 @@ impl LowLevelTransport {
     fn get_read_timeout(&self) -> Result<Option<std::time::Duration>, Error> {
         match self {
             Self::Tcp(s) => Ok(s.read_timeout()?),
+            #[cfg(feature = "tls")]
             Self::Tls(s) => Ok(s.sock.read_timeout()?),
         }
     }
 
-    /// Neogtiate TLS
+    /// Returns the write timeout associated with the low level transport.
+    #[cfg(test)]
+    pub(crate) fn get_write_timeout(
+        &self,
+    ) -> Result<Option<std::time::Duration>, Error> {
+        match self {
+            Self::Tcp(s) => Ok(s.write_timeout()?),
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => Ok(s.sock.write_timeout()?),
+        }
+    }
+
+    /// Negotiates TLS.
+    #[cfg(feature = "tls")]
     fn negotiate_tls(
         self,
         server_name: &str,
@@ -134,6 +163,7 @@ impl LowLevelTransport {
 
     /// Returns the address of the database to which the low level transport is
     /// connected.
+    #[cfg(feature = "tls")]
     fn peer_addr(&self) -> Result<SocketAddr, Error> {
         match self {
             Self::Tcp(s) => Ok(s.peer_addr()?),
@@ -141,13 +171,37 @@ impl LowLevelTransport {
         }
     }
 
+    /// Fails closed when TLS support is not compiled in.
+    #[cfg(not(feature = "tls"))]
+    fn negotiate_tls(
+        self,
+        _server_name: &str,
+        _config: &Config,
+    ) -> Result<Self, Error> {
+        Err(Error::tls_not_supported())
+    }
+
     /// Reads bytes from the low level transport and returns the number of
     /// bytes read.
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Tcp(s) => s.read(buf),
+            #[cfg(feature = "tls")]
             Self::Tls(s) => s.read(buf),
         }
+    }
+
+    /// Sets the read timeout for the low level transport.
+    pub(crate) fn set_read_timeout(
+        &self,
+        duration: Option<std::time::Duration>,
+    ) -> Result<(), Error> {
+        let stream = match self {
+            Self::Tcp(s) => s,
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => &s.sock,
+        };
+        Ok(stream.set_read_timeout(duration)?)
     }
 
     /// Sets the read and write timeouts for the low level transport.
@@ -157,9 +211,23 @@ impl LowLevelTransport {
     ) -> Result<(), Error> {
         let stream = match self {
             Self::Tcp(s) => s,
+            #[cfg(feature = "tls")]
             Self::Tls(s) => &s.sock,
         };
         stream.set_read_timeout(duration)?;
+        Ok(stream.set_write_timeout(duration)?)
+    }
+
+    /// Bounds writes and TLS handshake I/O during connection establishment.
+    pub(crate) fn set_write_timeout(
+        &self,
+        duration: Option<std::time::Duration>,
+    ) -> Result<(), Error> {
+        let stream = match self {
+            Self::Tcp(s) => s,
+            #[cfg(feature = "tls")]
+            Self::Tls(s) => &s.sock,
+        };
         Ok(stream.set_write_timeout(duration)?)
     }
 
@@ -167,6 +235,7 @@ impl LowLevelTransport {
     fn shutdown(&mut self) -> Result<(), Error> {
         let stream = match self {
             Self::Tcp(s) => s,
+            #[cfg(feature = "tls")]
             Self::Tls(s) => {
                 s.conn.send_close_notify();
                 s.flush()?;
@@ -181,6 +250,7 @@ impl LowLevelTransport {
     fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
         match self {
             Self::Tcp(s) => s.write_all(data),
+            #[cfg(feature = "tls")]
             Self::Tls(s) => s.write_all(data),
         }
     }
@@ -202,6 +272,7 @@ pub(crate) struct Transport {
 // a custom client certificate resolver is required because the client
 // certificates supplied by Oracle Database are v1 certificates and rustls will
 // not accept anything less than v3 certificates
+#[cfg(feature = "tls")]
 #[derive(Debug)]
 struct CustomClientCertResolver {
     provider: Arc<CryptoProvider>,
@@ -213,10 +284,13 @@ struct CustomClientCertResolver {
 const BYTES_PER_LINE: usize = 8;
 
 // PEM file header/footers
+#[cfg(feature = "tls")]
 const PEM_ENCRYPTED_PRIVATE_KEY_HEADER: &str =
     "-----BEGIN ENCRYPTED PRIVATE KEY-----";
+#[cfg(feature = "tls")]
 const PEM_ENCRYPTED_PRIVATE_KEY_FOOTER: &str =
     "-----END ENCRYPTED PRIVATE KEY-----";
+#[cfg(feature = "tls")]
 const PEM_UNENCRYPTED_PRIVATE_KEY_HEADER: &str = "-----BEGIN PRIVATE KEY-----";
 
 /// Returns the character to use for the given byte when displaying packet
@@ -271,6 +345,28 @@ fn print_packet(operation: &str, data: &[u8]) {
     println!("{}\n", output_lines.join("\n"));
 }
 
+/// Keep the packet log format without linking a general strftime formatter.
+fn format_op_header(
+    now: jiff::civil::DateTime,
+    op: &str,
+    op_num: usize,
+    socket_num: &str,
+) -> String {
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06} {} [op {}] on socket {}",
+        now.year(),
+        now.month(),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+        now.subsec_nanosecond() / 1_000,
+        op,
+        op_num,
+        socket_num
+    )
+}
+
 impl Transport {
     /// Extracts a packet from the data that has been received from the
     /// database. If insufficient bytes have been read, None is returned which
@@ -301,12 +397,17 @@ impl Transport {
 
     /// Returns the op header used when displaying packet data.
     fn get_op_header(&self, op: &str) -> String {
-        let formatted_date =
-            jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.6f");
-
-        format!(
-            "{} {} [op {}] on socket {}",
-            formatted_date, op, self.op_num, self.socket_num
+        let Some((now, offset)) = crate::utils::local_now() else {
+            return format!(
+                "{} [op {}] on socket {}",
+                op, self.op_num, self.socket_num
+            );
+        };
+        format_op_header(
+            offset.to_datetime(now),
+            op,
+            self.op_num,
+            &self.socket_num,
         )
     }
 
@@ -359,10 +460,13 @@ impl Transport {
         stream: TcpStream,
         address: &Address,
         config: &Config,
+        remaining: Option<std::time::Duration>,
     ) -> Result<(), Error> {
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(None)?;
-        stream.set_write_timeout(None)?;
+        // TCPS performs TLS handshake I/O through this same socket; never
+        // erase the overall connect deadline between TCP dial and TLS.
+        stream.set_read_timeout(remaining)?;
+        stream.set_write_timeout(remaining)?;
         self.socket_num = get_socket_num(&stream);
         self.low_level_transport = Some(LowLevelTransport::Tcp(stream));
         if address.protocol() == "tcps" {
@@ -379,6 +483,17 @@ impl Transport {
             .as_ref()
             .ok_or_else(Error::not_connected)
             .and_then(|t| t.get_read_timeout())
+    }
+
+    /// Returns the write timeout associated with the transport.
+    #[cfg(test)]
+    pub(crate) fn get_write_timeout(
+        &self,
+    ) -> Result<Option<std::time::Duration>, Error> {
+        self.low_level_transport
+            .as_ref()
+            .ok_or_else(Error::not_connected)
+            .and_then(|t| t.get_write_timeout())
     }
 
     /// Negotiates TLS on the connection.
@@ -416,6 +531,7 @@ impl Transport {
 
     /// Returns the address of the database to which the transport is
     /// connected.
+    #[cfg(feature = "tls")]
     pub(crate) fn peer_addr(&self) -> Result<SocketAddr, Error> {
         self.low_level_transport
             .as_ref()
@@ -504,6 +620,17 @@ impl Transport {
         self.max_packet_size = size;
     }
 
+    /// Sets the read timeout for the transport.
+    pub(crate) fn set_read_timeout(
+        &self,
+        duration: Option<std::time::Duration>,
+    ) -> Result<(), Error> {
+        self.low_level_transport
+            .as_ref()
+            .ok_or_else(Error::not_connected)
+            .and_then(|t| t.set_read_timeout(duration))
+    }
+
     /// Sets the read and write timeouts for the transport.
     pub(crate) fn set_timeout(
         &self,
@@ -515,18 +642,44 @@ impl Transport {
             .and_then(|t| t.set_timeout(duration))
     }
 
+    /// Sets the write timeout for TCP or the socket under TCPS.
+    pub(crate) fn set_write_timeout(
+        &self,
+        duration: Option<std::time::Duration>,
+    ) -> Result<(), Error> {
+        self.low_level_transport
+            .as_ref()
+            .ok_or_else(Error::not_connected)
+            .and_then(|t| t.set_write_timeout(duration))
+    }
+
     /// Indicates that the full packet size should be used for all subsequent
     /// packets sent on the transport.
     pub(crate) fn set_full_packet_size(&mut self) {
         self.full_packet_size = true;
     }
 
+    /// Installs an already connected stream without any negotiation.
+    #[cfg(test)]
+    pub(crate) fn connect_stream_for_test(&mut self, stream: TcpStream) {
+        stream.set_nodelay(true).unwrap();
+        self.low_level_transport = Some(LowLevelTransport::Tcp(stream));
+    }
+
     /// Returns whether this transport is currently wrapped in TLS.
     pub(crate) fn uses_tls(&self) -> bool {
-        matches!(self.low_level_transport, Some(LowLevelTransport::Tls(_)))
+        #[cfg(feature = "tls")]
+        {
+            matches!(self.low_level_transport, Some(LowLevelTransport::Tls(_)))
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            false
+        }
     }
 }
 
+#[cfg(feature = "tls")]
 impl CustomClientCertResolver {
     /// Creates a new empty structure and returns it.
     fn new() -> Self {
@@ -629,6 +782,7 @@ impl CustomClientCertResolver {
     }
 }
 
+#[cfg(feature = "tls")]
 impl rustls::client::ResolvesClientCert for CustomClientCertResolver {
     fn resolve(
         &self,
@@ -640,5 +794,76 @@ impl rustls::client::ResolvesClientCert for CustomClientCertResolver {
 
     fn has_certs(&self) -> bool {
         self.key.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    /// Builds a non-data packet with a 16-bit length header (pre-negotiation
+    /// framing) and the given body.
+    fn packet_bytes(packet_type: u8, body: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(body.len() + 8).unwrap();
+        let mut bytes = len.to_be_bytes().to_vec();
+        bytes.extend([0, 0, packet_type, 0, 0, 0]);
+        bytes.extend(body);
+        bytes
+    }
+
+    #[test]
+    fn read_timeout_inside_a_packet_keeps_the_partial_packet() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first = packet_bytes(constants::PACKET_TYPE_MARKER, &[1, 0, 2, 9]);
+        let second = packet_bytes(constants::PACKET_TYPE_MARKER, &[1, 0, 1]);
+        let (resume_send, resume_recv) = mpsc::channel::<()>();
+        let (first_c, second_c) = (first.clone(), second.clone());
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            // header plus part of the body: the client sees a partial packet
+            sock.write_all(&first_c[..10]).unwrap();
+            sock.flush().unwrap();
+            resume_recv.recv().unwrap();
+            sock.write_all(&first_c[10..]).unwrap();
+            sock.write_all(&second_c).unwrap();
+            sock.flush().unwrap();
+        });
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let mut transport = Transport::new();
+        transport.set_max_packet_size(8192);
+        transport.low_level_transport = Some(LowLevelTransport::Tcp(stream));
+
+        let err = transport.receive_packet().err().unwrap();
+        assert!(err.is_call_timeout_exceeded());
+        resume_send.send(()).unwrap();
+        transport.set_read_timeout(None).unwrap();
+
+        let packet = transport.receive_packet().unwrap();
+        assert_eq!(packet.packet_type(), constants::PACKET_TYPE_MARKER);
+        assert_eq!(packet.data(), &first[8..]);
+        let packet = transport.receive_packet().unwrap();
+        assert_eq!(packet.data(), &second[8..]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn packet_header_preserves_padding_and_truncates_to_microseconds() {
+        let early = jiff::civil::date(2026, 3, 5).at(4, 7, 9, 7_000);
+        let late = jiff::civil::date(2026, 3, 5).at(23, 59, 59, 999_999_999);
+        assert_eq!(
+            format_op_header(early, "Sending packet", 12, "42"),
+            "2026-03-05 04:07:09.000007 Sending packet [op 12] on socket 42"
+        );
+        assert_eq!(
+            format_op_header(late, "Receiving packet", 3, "7"),
+            "2026-03-05 23:59:59.999999 Receiving packet [op 3] on socket 7"
+        );
     }
 }

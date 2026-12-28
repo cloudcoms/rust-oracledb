@@ -9,7 +9,8 @@ distribution of the driver.
 On top of an upstream release tag, as small commits that each stand alone:
 
 1. The upstream transport connect timeout (included in beta.5; no fork cherry-pick).
-2. A fix for a partially received packet being dropped after a read timeout.
+2. A regression test for a partially received packet after a read timeout.
+   Beta.7 buffers the complete packet before setting used_bytes (f44da9c).
 3. `Config::set_connect_timeout()`: one deadline for TCP, TLS, Oracle Net and
    authentication (`ErrorKind::ConnectTimeoutExceeded`). Connect-time reads
    and writes are bounded, including TCPS handshake; descriptor-specific
@@ -36,10 +37,12 @@ On top of an upstream release tag, as small commits that each stand alone:
    builds exclude `rustls`, `aws-lc-sys`, `webpki-roots`, and `pkcs8` for
    minimal binary size. TCPS requests fail closed with `ErrorKind::TlsOperation`
    when `tls` is not enabled.
-9. `Transport::get_op_header()` formats `RSO_DEBUG_PACKETS` timestamps directly
-   via `chrono::{Datelike, Timelike}` instead of `chrono::format::strftime`,
-   preserving identical output while dropping `chrono::format` tables from
-   size-focused binaries.
+9. Numeric packet header timestamps retain six fractional digits. On Windows,
+   the local offset comes from the OS via the safe time crate at the given
+   instant. The default build does not embed the Jiff time zone database.
+   ORA_SDTZ takes precedence. System offset lookup failure falls back to UTC.
+   LTZ decoding applies the negotiated fixed offset with jiff-core civil
+   arithmetic, retaining subsecond precision and Oracle year limits.
 
 Breaks are always sent in band, as the upstream driver and python-oracledb
 on Windows do. python-oracledb thin on other platforms sends them out of
@@ -86,7 +89,7 @@ break tests.
 
 - `main` mirrors upstream `main` and is never committed to.
 - `dbwork/break-<upstream version>` holds the patches on top of the upstream
-  tag of that version, e.g. `dbwork/break-beta6` on `v26.0.0-beta.6`. The
+  tag of that version, e.g. `dbwork/break-beta7` on `v26.0.0-beta.7`. The
   crate version is unchanged, so `[patch.crates-io]` replaces exactly the
   version the consumer pins.
 - Consumers pin a full commit SHA, and every pinned SHA is also tagged
@@ -103,6 +106,20 @@ this fork is proposed upstream as code until that is settled.
 
 [cloudcoms/dbwork]: https://github.com/cloudcoms/dbwork
 [oracle/rust-oracledb]: https://github.com/oracle/rust-oracledb
+
+## Beta.7 sync (2026-12-28)
+
+- Upstream base is v26.0.0-beta.7 (fca611c868ecf537ea686143fcea6242179830a0).
+- Keep the upstream packet buffer, reset-marker detection, fallible message
+  serialization and row sink cleanup. The fork handles interrupt requests,
+  late acknowledgements, read polling and the overall connect deadline.
+- Decode WireValue::NationalText in ordinary result rows by negotiated
+  national charset. Arrow, object attributes, binds and locator reads are
+  outside that change. The loopback tests require no database.
+- Keep chrono optional. TCPS and token/IAM authentication require TLS.
+  The protected live gate is separate from database-free Draft checks.
+- Exclude upstream's push-triggered Test Pilot workflow before bootstrap.
+  The fork never provisions a database or creates a test schema.
 
 ## Beta.6 sync (2026-12-12)
 

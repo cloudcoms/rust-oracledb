@@ -32,6 +32,7 @@ use std::ops::Deref;
 
 use crate::constants;
 use crate::error::Error;
+#[cfg(feature = "arrow")]
 use crate::utils;
 
 pub(crate) struct ReadBuffer<'buf> {
@@ -360,6 +361,7 @@ impl WireBytes<'_> {
 
     #[inline]
     /// Converts the object into an owned String from UTF-16 encoding.
+    #[cfg(feature = "arrow")]
     pub(crate) fn to_string_from_utf16(&self) -> Result<String, Error> {
         utils::utf16be_bytes_to_string(self)
     }

@@ -47,6 +47,7 @@ impl SecretValue {
 
     /// Returns the original secret value as a string. If the original value
     /// was not a string, the function panics.
+    #[cfg(feature = "tls")]
     pub(crate) fn get_value_as_string(&self) -> String {
         String::from_utf8(self.get_value()).unwrap()
     }

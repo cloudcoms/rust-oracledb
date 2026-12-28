@@ -167,7 +167,10 @@ impl DbValue {
                 Ok(Self::Json(JsonValue::from_buf_fallible(&mut buf)?))
             }
             WireValue::NationalText(v) => {
-                Ok(Self::String(v.to_string_from_utf16()?))
+                Ok(Self::String(crate::utils::nchar_bytes_to_string(
+                    &v,
+                    client.get_ncharset_id(),
+                )?))
             }
             WireValue::Number(v) => {
                 Ok(Self::Number(OracleNumber::from_buf(&v)))
@@ -180,7 +183,7 @@ impl DbValue {
                 let mut value = OracleTimestamp::from_buf(&v);
                 if metadata.db_type() == crate::DB_TYPE_TIMESTAMP_LTZ {
                     value = value.adjust_timestamp_ltz_to_utc(
-                        client.db_timezone_offset()?,
+                        client.db_timezone_offset_seconds()?,
                     )?;
                 }
                 Ok(Self::Timestamp(value))
