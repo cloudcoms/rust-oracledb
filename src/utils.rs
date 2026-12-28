@@ -234,10 +234,17 @@ pub fn is_simple_sql_name(value: &str) -> bool {
     parser.parse_simple_sql_name().is_some() && parser.next_char().is_none()
 }
 
+/// Packet diagnostics and session defaults should still work if the clock
+/// is outside Jiff's range. Keep this path independent of error formatting.
+pub(crate) fn local_now() -> Option<(jiff::Timestamp, jiff::tz::Offset)> {
+    let now = jiff::Timestamp::try_from(std::time::SystemTime::now()).ok()?;
+    Some((now, local_offset(now)))
+}
+
 /// Resolve the local offset at the requested instant, including DST. Do not
 /// cache the offset across sessions. Like Jiff, fall back to UTC on failure.
 #[cfg(windows)]
-pub(crate) fn local_offset(at: jiff::Timestamp) -> jiff::tz::Offset {
+fn local_offset(at: jiff::Timestamp) -> jiff::tz::Offset {
     time::OffsetDateTime::from_unix_timestamp(at.as_second())
         .ok()
         .and_then(|t| time::UtcOffset::local_offset_at(t).ok())
@@ -246,7 +253,7 @@ pub(crate) fn local_offset(at: jiff::Timestamp) -> jiff::tz::Offset {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn local_offset(at: jiff::Timestamp) -> jiff::tz::Offset {
+fn local_offset(at: jiff::Timestamp) -> jiff::tz::Offset {
     jiff::tz::TimeZone::system().to_offset(at)
 }
 

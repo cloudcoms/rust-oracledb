@@ -378,3 +378,111 @@ fn connect_without_retry_does_not_sleep_after_failure() {
     // retry delay must NOT be added after the final failed attempt.
     assert!(elapsed < Duration::from_secs(4), "took {elapsed:?}");
 }
+
+#[test]
+fn national_text_obeys_the_negotiated_charset_on_the_wire_path() {
+    use crate::db_value::DbValue;
+    use crate::metadata::Metadata;
+    use crate::read_buffer::WireBytes;
+    use crate::wire_value::WireValue;
+
+    let mut client = Client::new(Config::default(), String::new());
+    let text = "한글\u{1f604}";
+    let utf16 = crate::utils::string_to_utf16be_bytes(text);
+    let cesu8 = b"\xed\x95\x9c\xea\xb8\x80\xed\xa0\xbd\xed\xb8\x84";
+    for ty in [
+        crate::DB_TYPE_NCHAR,
+        crate::DB_TYPE_NVARCHAR,
+        crate::DB_TYPE_LONG_NVARCHAR,
+    ] {
+        let metadata = Metadata::new_scalar("N", ty, 12);
+        for (id, bytes) in [
+            (constants::CHARSET_ID_CESU8, WireBytes::Borrowed(cesu8)),
+            (
+                constants::CHARSET_ID_UTF16,
+                WireBytes::Owned(utf16.clone().into_boxed_slice()),
+            ),
+        ] {
+            client.set_charset_ids(constants::CHARSET_ID_UTF8, id);
+            let decoded = DbValue::from_wire_value(
+                WireValue::NationalText(bytes),
+                &client,
+                &metadata,
+            )
+            .unwrap();
+            assert!(matches!(decoded, DbValue::String(s) if s == text));
+        }
+    }
+}
+
+#[cfg(not(feature = "tls"))]
+#[test]
+fn token_authentication_never_falls_back_to_tcp() {
+    for cfg in [
+        Config::default().set_token("test"),
+        Config::default().set_token_and_private_key("test", "test"),
+    ] {
+        let cfg = cfg.set_connect_string("127.0.0.1:1/service").unwrap();
+        let mut client = Client::new(cfg, String::new());
+        assert_eq!(
+            client.connect().err().unwrap().kind(),
+            &ErrorKind::AuthRequiresTcps
+        );
+    }
+}
+
+#[test]
+fn ltz_uses_the_database_offset_and_preserves_fractions() {
+    use crate::OracleIntervalDS;
+    use crate::OracleTimestamp;
+    let mut client = Client::new(Config::default(), String::new());
+    for (hours, minutes, local, expected) in [
+        (9, 0, (2024, 3, 1, 0, 30), (2024, 2, 29, 15, 30)),
+        (-5, -30, (2025, 12, 31, 20, 0), (2026, 1, 1, 1, 30)),
+        (0, 0, (9999, 12, 31, 23, 59), (9999, 12, 31, 23, 59)),
+    ] {
+        client.set_db_timezone_offset(OracleIntervalDS::new(
+            0, hours, minutes, 0, 0,
+        ));
+        let (y, m, d, h, min) = local;
+        let date =
+            OracleTimestamp::new_timestamp(y, m, d, h, min, 59, 123_456_789)
+                .unwrap();
+        let value = date
+            .adjust_timestamp_ltz_to_utc(
+                client.db_timezone_offset_seconds().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                value.year(),
+                value.month(),
+                value.day(),
+                value.hour(),
+                value.minute()
+            ),
+            expected
+        );
+        assert_eq!(value.second(), 59);
+        assert_eq!(value.nanoseconds(), 123_456_789);
+        assert!(value.is_utc());
+    }
+    client.set_db_timezone_offset(OracleIntervalDS::new(1, 0, 0, 0, 0));
+    assert!(matches!(
+        client.db_timezone_offset_seconds().unwrap_err().kind(),
+        ErrorKind::NotImplemented(_)
+    ));
+    for (year, offset) in [(1, 3600), (-4712, 3600)] {
+        let date = OracleTimestamp::new_date(year, 1, 1).unwrap();
+        assert!(matches!(
+            date.adjust_timestamp_ltz_to_utc(offset).unwrap_err().kind(),
+            ErrorKind::OutOfRange(_)
+        ));
+    }
+    let last =
+        OracleTimestamp::new_timestamp(9999, 12, 31, 23, 59, 59, 0).unwrap();
+    assert!(matches!(
+        last.adjust_timestamp_ltz_to_utc(-3600).unwrap_err().kind(),
+        ErrorKind::OutOfRange(_)
+    ));
+}

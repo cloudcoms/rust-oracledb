@@ -752,6 +752,7 @@ dependencies = [
  "cbc",
  "chrono",
  "jiff",
+ "jiff-core",
  "md-5",
  "pbkdf2",
  "pkcs8",

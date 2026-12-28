@@ -1182,16 +1182,14 @@ impl Client {
         }
     }
 
-    /// Returns the database time zone offset.
-    pub(crate) fn db_timezone_offset(
-        &self,
-    ) -> Result<jiff::SignedDuration, Error> {
+    /// Returns the database time zone offset in seconds.
+    pub(crate) fn db_timezone_offset_seconds(&self) -> Result<i32, Error> {
         if self.db_timezone_offset.days() != 0 {
             Err(Error::not_implemented("named database time zone"))
         } else {
             let offset = self.db_timezone_offset;
-            Ok(jiff::SignedDuration::from_hours(offset.hours().into())
-                + jiff::SignedDuration::from_mins(offset.minutes().into()))
+            Ok(i32::from(offset.hours()) * 3600
+                + i32::from(offset.minutes()) * 60)
         }
     }
 

@@ -79,14 +79,39 @@ impl OracleTimestamp {
     /// offset.
     pub(crate) fn adjust_timestamp_ltz_to_utc(
         mut self,
-        db_timezone_offset: jiff::SignedDuration,
+        db_offset_seconds: i32,
     ) -> Result<Self, Error> {
-        if !db_timezone_offset.is_zero() {
-            let date = jiff::civil::DateTime::try_from(self)?;
-            let new_date = date
-                .checked_sub(db_timezone_offset)
-                .map_err(|err| Error::out_of_range(err.to_string()))?;
-            self = Self::try_from(new_date)?;
+        // The protocol gives a fixed UTC offset. Jiff's core civil arithmetic
+        // preserves nanoseconds without calendar spans or named time zones.
+        if db_offset_seconds != 0 {
+            let date = jiff_core::civil::DateTime::new(
+                self.year,
+                self.month.try_into()?,
+                self.day.try_into()?,
+                self.hour.try_into()?,
+                self.minute.try_into()?,
+                self.second.try_into()?,
+                self.nanoseconds.try_into()?,
+            )
+            .map_err(|_| Error::out_of_range("invalid local timestamp"))?;
+            let seconds =
+                db_offset_seconds.checked_neg().ok_or_else(|| {
+                    Error::out_of_range("invalid database time zone offset")
+                })?;
+            let utc = date.checked_add_seconds(seconds).map_err(|_| {
+                Error::out_of_range("UTC timestamp out of range")
+            })?;
+            self.year = utc.date().year();
+            if self.year == 0 || self.year < -4712 {
+                return Err(Error::out_of_range(
+                    "UTC year outside Oracle range",
+                ));
+            }
+            self.month = utc.date().month().try_into()?;
+            self.day = utc.date().day().try_into()?;
+            self.hour = utc.time().hour().try_into()?;
+            self.minute = utc.time().minute().try_into()?;
+            self.second = utc.time().second().try_into()?;
         }
         self.is_utc = true;
         Ok(self)

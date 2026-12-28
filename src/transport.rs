@@ -397,9 +397,14 @@ impl Transport {
 
     /// Returns the op header used when displaying packet data.
     fn get_op_header(&self, op: &str) -> String {
-        let now = jiff::Timestamp::now();
+        let Some((now, offset)) = crate::utils::local_now() else {
+            return format!(
+                "{} [op {}] on socket {}",
+                op, self.op_num, self.socket_num
+            );
+        };
         format_op_header(
-            crate::utils::local_offset(now).to_datetime(now),
+            offset.to_datetime(now),
             op,
             self.op_num,
             &self.socket_num,
