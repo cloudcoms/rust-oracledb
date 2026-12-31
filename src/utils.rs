@@ -243,7 +243,7 @@ pub(crate) fn local_now() -> Option<(jiff::Timestamp, jiff::tz::Offset)> {
 
 /// Resolve the local offset at the requested instant, including DST. Do not
 /// cache the offset across sessions. Like Jiff, fall back to UTC on failure.
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", target_env = "musl")))]
 fn local_offset(at: jiff::Timestamp) -> jiff::tz::Offset {
     time::OffsetDateTime::from_unix_timestamp(at.as_second())
         .ok()
@@ -252,7 +252,7 @@ fn local_offset(at: jiff::Timestamp) -> jiff::tz::Offset {
         .unwrap_or(jiff::tz::Offset::UTC)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(target_os = "linux", target_env = "musl"))))]
 fn local_offset(at: jiff::Timestamp) -> jiff::tz::Offset {
     jiff::tz::TimeZone::system().to_offset(at)
 }
@@ -260,6 +260,45 @@ fn local_offset(at: jiff::Timestamp) -> jiff::tz::Offset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Test POSIX rules without requiring tzdata in a minimal image. Use
+    // fresh processes so TZ cannot race the other tests or libc's cache.
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    #[test]
+    fn musl_local_offset_follows_tz_and_dst() {
+        const PROBE: &str = "ORACLEDB_TEST_LOCAL_OFFSET";
+        let cases = [
+            ("UTC0", 0, 0),
+            ("KST-9", 32400, 32400),
+            ("NPT-5:45", 20700, 20700),
+            ("EST5EDT,M3.2.0,M11.1.0", -18000, -14400),
+        ];
+        if std::env::var_os(PROBE).is_some() {
+            let tz = std::env::var("TZ").unwrap();
+            let (_, winter, summer) =
+                cases.iter().find(|c| c.0 == tz).unwrap();
+            let offset = |t| {
+                local_offset(jiff::Timestamp::from_second(t).unwrap())
+                    .seconds()
+            };
+            assert_eq!(offset(1_704_067_200), *winter); // Jan 1, 2024
+            assert_eq!(offset(1_719_792_000), *summer); // Jul 1, 2024
+            return;
+        }
+        for (tz, _, _) in cases {
+            let result =
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "utils::tests::musl_local_offset_follows_tz_and_dst",
+                    ])
+                    .env(PROBE, "1")
+                    .env("TZ", tz)
+                    .output()
+                    .unwrap();
+            assert!(result.status.success(), "{tz}: {result:?}");
+        }
+    }
 
     #[test]
     fn cesu8_decodes_bmp_text_like_utf8() {
