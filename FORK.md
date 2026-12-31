@@ -37,9 +37,11 @@ On top of an upstream release tag, as small commits that each stand alone:
    builds exclude `rustls`, `aws-lc-sys`, `webpki-roots`, and `pkcs8` for
    minimal binary size. TCPS requests fail closed with `ErrorKind::TlsOperation`
    when `tls` is not enabled.
-9. Numeric packet header timestamps retain six fractional digits. On Windows,
-   the local offset comes from the OS via the safe time crate at the given
-   instant. The default build does not embed the Jiff time zone database.
+9. Numeric packet header timestamps retain six fractional digits. On Windows
+   and Linux musl, the safe time crate asks the platform for the offset at
+   that instant. The static worker uses musl and the host zoneinfo files or
+   a POSIX TZ rule without a second time zone loader. Other targets keep
+   Jiff system zone detection.
    ORA_SDTZ takes precedence. System offset lookup failure falls back to UTC.
    LTZ decoding applies the negotiated fixed offset with jiff-core civil
    arithmetic, retaining subsecond precision and Oracle year limits.
